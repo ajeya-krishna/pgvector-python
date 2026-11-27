@@ -25,19 +25,13 @@ async def create_schema(conn):
     await conn.execute("CREATE INDEX ON documents USING GIN (to_tsvector('english', content))")
 
 
-async def insert_data(conn):
-    model = SentenceTransformer('multi-qa-MiniLM-L6-cos-v1')
-    embeddings = model.encode(sentences)
-
+async def insert_data(conn, embeddings):
     sql = 'INSERT INTO documents (content, embedding) VALUES ' + ', '.join(['(%s, %s)' for _ in embeddings])
     params = list(itertools.chain(*zip(sentences, embeddings)))
     await conn.execute(sql, params)
 
 
-async def semantic_search(conn, query):
-    model = SentenceTransformer('multi-qa-MiniLM-L6-cos-v1')
-    embedding = model.encode(query)
-
+async def semantic_search(conn, embedding):
     async with conn.cursor() as cur:
         await cur.execute('SELECT id, content FROM documents ORDER BY embedding <=> %s LIMIT 5', (embedding,))
         return await cur.fetchall()
@@ -60,12 +54,21 @@ def rerank(query, results):
 
 
 async def main():
-    conn = await psycopg.AsyncConnection.connect(dbname='pgvector_example', autocommit=True)
-    await create_schema(conn)
-    await insert_data(conn)
+    dsn = 'dbname=pgvector_example'
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as semantic_conn:
+        await create_schema(semantic_conn)
 
-    # perform queries in parallel
-    results = await asyncio.gather(semantic_search(conn, query), keyword_search(conn, query))
+        model = SentenceTransformer('multi-qa-MiniLM-L6-cos-v1')
+        await insert_data(semantic_conn, model.encode(sentences))
+        embedding = model.encode(query)
+
+        # Use a second connection because Psycopg serializes queries on each connection.
+        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as keyword_conn:
+            results = await asyncio.gather(
+                semantic_search(semantic_conn, embedding),
+                keyword_search(keyword_conn, query),
+            )
+
     results = rerank(query, results)
     print(results)
 
